@@ -20,6 +20,21 @@ Fuzzy dark matter is represented by the wave function, :math:`\psi`, normalized 
 where the gravitational potential :math:`V` is sourced by the
 total density of matter: :math:`\rho_{\rm tot}=\rho_{\rm dm}+\rho_{\rm gas}+\rho_{\rm stars}`, and :math:`\overline{\rho}_{\rm tot}` is the mean density in the periodic box.
 
+For a nonzero self-interaction scale, the Schrödinger equation also includes
+the leading quartic and sextic terms from the axion potential:
+
+.. math::
+
+  i\,\frac{\partial \psi}{\partial t} =
+  -\frac{\hbar}{2m}\,\nabla^2 \psi
+  + \frac{m}{\hbar}\,V \psi
+  + \frac{4\pi\hbar a_s}{m^2}|\psi|^2\psi
+  + \frac{32\pi\hbar^3 a_s^2}{3m^5c^2}|\psi|^4\psi
+
+Here :math:`a_s` is the signed scattering length. Jaxion uses a negative
+``f_15`` value for attractive quartic self-interaction and a positive value
+for repulsive quartic self-interaction.
+
 For cosmological simulations, one can define:
 
 .. math::

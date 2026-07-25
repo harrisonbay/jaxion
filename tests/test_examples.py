@@ -1,6 +1,7 @@
 import jax.numpy as jnp
-from jaxion.utils import run_example_main
 import pytest
+
+from jaxion.utils import run_example_main
 
 rel_tol = 1e-3
 
@@ -12,7 +13,7 @@ def test_tidal_stripping():
     )
     assert sim.resolution == 32
     assert sim.state["t"] > 0.0
-    assert jnp.mean(jnp.abs(sim.state["psi"])) == pytest.approx(162.028, rel=rel_tol)
+    assert jnp.mean(jnp.abs(sim.state["psi"])) == pytest.approx(169.0125, rel=rel_tol)
 
 
 def test_tidal_stripping_distributed_emulate():
@@ -22,7 +23,7 @@ def test_tidal_stripping_distributed_emulate():
     )
     assert sim.resolution == 32
     assert sim.state["t"] > 0.0
-    assert jnp.mean(jnp.abs(sim.state["psi"])) == pytest.approx(162.028, rel=rel_tol)
+    assert jnp.mean(jnp.abs(sim.state["psi"])) == pytest.approx(169.0125, rel=rel_tol)
 
 
 def test_heating_gas():

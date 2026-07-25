@@ -1,29 +1,31 @@
+import json
+import math
+import os
+import time
+
 import jax
 import jax.numpy as jnp
 import orbax.checkpoint as ocp
-import os
-import json
-import time
 
 from .constants import constants
-from .quantum import quantum_kick, quantum_drift, quantum_velocity
+from .cosmology import get_next_scale_factor, get_supercomoving_time_interval
 from .gravity import calculate_gravitational_potential
-from .hydro import hydro_fluxes, hydro_accelerate
+from .hydro import hydro_accelerate, hydro_fluxes
 from .particles import (
-    particles_accelerate,
-    particles_drift,
-    particles_accrete_gas,
     bin_particles,
+    particles_accelerate,
+    particles_accrete_gas,
+    particles_drift,
 )
-from .cosmology import get_supercomoving_time_interval, get_next_scale_factor
+from .quantum import quantum_drift, quantum_kick, quantum_velocity
 from .utils import (
-    set_up_parameters,
-    print_parameters,
     print_distributed_info,
+    print_parameters,
+    set_up_parameters,
     xmeshgrid,
     xmeshgrid_transpose,
-    xzeros,
     xones,
+    xzeros,
 )
 from .visualization import plot_sim
 
@@ -65,6 +67,33 @@ class Simulation:
             raise ValueError("aspect_ratio * resolution must be an integer.")
         if self.nx % 2 != 0:
             raise ValueError("nx (aspect_ratio * resolution) must be divisible by 2.")
+        if self.params["time"]["safety_factor"] <= 0:
+            raise ValueError("time.safety_factor must be positive.")
+        if self.params["output"]["num_checkpoints"] <= 0:
+            raise ValueError("output.num_checkpoints must be positive.")
+        if (
+            self.params["time"]["max_timestep"] is not None
+            and self.params["time"]["max_timestep"] <= 0
+        ):
+            raise ValueError("time.max_timestep must be positive when provided.")
+        if self.params["physics"]["quantum"] and self.params["quantum"]["m_22"] <= 0:
+            raise ValueError("quantum.m_22 must be positive.")
+        if self.params["physics"]["hydro"] and self.params["hydro"]["sound_speed"] < 0:
+            raise ValueError("hydro.sound_speed cannot be negative.")
+        if (
+            self.params["quantum"]["f_15"] != 0.0
+            and not self.params["physics"]["quantum"]
+        ):
+            raise ValueError("Self-interaction requires quantum physics.")
+        if self.params["particles"]["accrete_gas"] and not (
+            self.params["physics"]["hydro"] and self.params["physics"]["particles"]
+        ):
+            raise ValueError("Gas accretion requires both hydro and particles.")
+        if (
+            self.params["particles"]["accrete_gas"]
+            and self.params["hydro"]["sound_speed"] <= 0
+        ):
+            raise ValueError("Gas accretion requires a positive sound speed.")
 
         if self.params["time"]["adaptive"]:
             raise NotImplementedError("Adaptive time stepping is not yet implemented.")
@@ -218,12 +247,106 @@ class Simulation:
     @property
     def nt(self):
         """
-        Return the number of timesteps
+        Return the number of fixed timesteps.
+
+        Automatic limits cover quantum drift and potential phase, nonlinear
+        self-interaction phase, the initial hydro CFL condition, particle
+        crossing time, and acceleration from the initial potential.
+        ``time.max_timestep`` can impose a stricter limit for evolving states.
         """
-        dx = self.dx
-        m_per_hbar = self.m_per_hbar
+        t_span = self._time_span()
         safety = self.params["time"]["safety_factor"]
-        dt_kin = safety * (m_per_hbar / 6.0) * (dx * dx)
+        timestep_limits = []
+
+        use_quantum = self.params["physics"]["quantum"]
+        use_gravity = self.params["physics"]["gravity"]
+        use_external_potential = self.params["physics"]["external_potential"]
+        use_hydro = self.params["physics"]["hydro"]
+        use_particles = self.params["physics"]["particles"]
+
+        if use_quantum:
+            dt_kin = safety * (self.m_per_hbar / 6.0) * self.dx**2
+            timestep_limits.append(float(dt_kin))
+
+        transport_speeds = []
+        if use_hydro:
+            signal_speed = jnp.max(
+                jnp.abs(self.state["vx"])
+                + jnp.abs(self.state["vy"])
+                + jnp.abs(self.state["vz"])
+                + 3.0 * self.sound_speed
+            )
+            if signal_speed > 0:
+                transport_speeds.append(signal_speed)
+
+        if use_particles and self.num_particles > 0:
+            crossing_speed = jnp.max(jnp.sum(jnp.abs(self.state["vel"]), axis=1))
+            if crossing_speed > 0:
+                transport_speeds.append(crossing_speed)
+
+        potential = None
+        acceleration = 0.0
+        if use_gravity or use_external_potential:
+            kx, ky, kz = self.kgrid
+            if use_gravity:
+                k_sq = kx**2 + ky**2 + kz**2
+                potential = self._calc_grav_potential(self.state, k_sq)
+            if use_external_potential:
+                external = self.state["V_ext"]
+                potential = external if potential is None else potential + external
+
+            if use_hydro or use_particles:
+                zeros = jnp.zeros_like(potential)
+                ax, ay, az = hydro_accelerate(
+                    zeros, zeros, zeros, potential, kx, ky, kz, 1.0
+                )
+                acceleration = jnp.max(jnp.abs(ax) + jnp.abs(ay) + jnp.abs(az))
+
+        if acceleration > 0:
+            if not transport_speeds:
+                transport_speeds.append(0.0)
+            for speed in transport_speeds:
+                crossing_dt = (2.0 * safety * self.dx) / (
+                    jnp.sqrt(speed**2 + 4.0 * acceleration * safety * self.dx) + speed
+                )
+                timestep_limits.append(float(crossing_dt))
+        else:
+            for speed in transport_speeds:
+                timestep_limits.append(float(safety * self.dx / speed))
+
+        if use_quantum:
+            quantum_potential = potential
+            if self.scattering_length != 0.0:
+                self_interaction = self._self_interaction_potential(self.state["psi"])
+                quantum_potential = (
+                    self_interaction
+                    if quantum_potential is None
+                    else quantum_potential + self_interaction
+                )
+            if quantum_potential is not None:
+                gauge_invariant_potential = quantum_potential - jnp.mean(
+                    quantum_potential
+                )
+                angular_frequency = self.m_per_hbar * jnp.max(
+                    jnp.abs(gauge_invariant_potential)
+                )
+                if angular_frequency > 0:
+                    timestep_limits.append(float(safety / angular_frequency))
+
+        max_timestep = self.params["time"]["max_timestep"]
+        if max_timestep is not None:
+            timestep_limits.append(float(max_timestep))
+
+        dt_limit = min(timestep_limits, default=float(t_span))
+        steps_required = max(1, math.ceil(float(t_span) / dt_limit))
+        num_checkpoints = self.params["output"]["num_checkpoints"]
+        return max(
+            num_checkpoints,
+            math.ceil(steps_required / num_checkpoints) * num_checkpoints,
+        )
+
+    def _time_span(self):
+        """Return the positive physical or supercomoving simulation interval."""
         if self.params["physics"]["cosmology"]:
             z_start = self.params["time"]["start"]
             z_end = self.params["time"]["end"]
@@ -237,10 +360,10 @@ class Simulation:
             t_start = self.params["time"]["start"]
             t_end = self.params["time"]["end"]
             t_span = t_end - t_start
-        num_checkpoints = self.params["output"]["num_checkpoints"]
-        nt = int(round(round(t_span / dt_kin) / num_checkpoints) * num_checkpoints)
 
-        return nt
+        if t_span <= 0:
+            raise ValueError("Simulation time interval must be positive.")
+        return t_span
 
     @property
     def axion_mass(self):
@@ -270,6 +393,17 @@ class Simulation:
             m = self.axion_mass
             a_s = sign * (hbar * c**3 * m) / (32.0 * jnp.pi * (f**2))
             return a_s
+
+    def _self_interaction_potential(self, psi):
+        """Return quartic plus sextic self-interaction specific potential."""
+        a_s = self.scattering_length
+        m = self.axion_mass
+        m_per_hbar = self.m_per_hbar
+        c = constants["speed_of_light"]
+        rho = jnp.abs(psi) ** 2
+        si_coeff = (4.0 * jnp.pi) * (a_s / m) / m_per_hbar**2
+        si_coeff2 = (32.0 * jnp.pi / 3.0) * (a_s / (m * c)) ** 2 / m_per_hbar**4
+        return si_coeff * rho + si_coeff2 * rho**2
 
     @property
     def m_per_hbar(self):
@@ -434,10 +568,6 @@ class Simulation:
         use_external_potential = self.params["physics"]["external_potential"]
         accrete_gas = self.params["particles"]["accrete_gas"]
         save = self.params["output"]["save"]
-        use_custom = self.custom_kick is not None or self.custom_drift is not None
-        if use_custom:
-            custom_kick = self.custom_kick
-            custom_drift = self.custom_drift
         use_callback = self.callback is not None
         if use_callback:
             custom_callback = self.callback
@@ -457,14 +587,7 @@ class Simulation:
 
         # self-interaction
         a_s = self.scattering_length
-        c = constants["speed_of_light"]
-        m = self.axion_mass
-        si_coeff = None
-        si_coeff2 = None
         do_self_interaction = a_s != 0.0
-        if do_self_interaction:
-            si_coeff = (4.0 * jnp.pi) * (a_s / m) / m_per_hbar**2
-            si_coeff2 = (32.0 * jnp.pi**2 / 3.0) * (a_s / (m * c)) ** 2 / m_per_hbar**4
 
         # hydro
         c_sound = self.params["hydro"]["sound_speed"]
@@ -480,7 +603,12 @@ class Simulation:
         k_sq = None
 
         # Fourier space variables
-        if use_gravity or use_quantum:
+        if (
+            use_gravity
+            or use_quantum
+            or self.custom_drift is not None
+            or (use_external_potential and (use_hydro or use_particles))
+        ):
             kx, ky, kz = self.kgrid
             k_sq = kx**2 + ky**2 + kz**2
 
@@ -497,6 +625,7 @@ class Simulation:
 
         def _kick(state, kx, ky, kz, k_sq, dt):
             # Kick (half-step)
+            V = None
             if use_gravity and use_external_potential:
                 V = self._calc_grav_potential(state, k_sq) + state["V_ext"]
             elif use_gravity:
@@ -504,16 +633,13 @@ class Simulation:
             elif use_external_potential:
                 V = state["V_ext"]
 
-            if use_gravity or use_external_potential:
-                if use_quantum:
-                    if do_self_interaction:
-                        rho = jnp.abs(state["psi"]) ** 2
-                        V_prime = V + si_coeff * rho + si_coeff2 * rho**2
-                        state["psi"] = quantum_kick(
-                            state["psi"], V_prime, m_per_hbar, dt
-                        )
-                    else:
-                        state["psi"] = quantum_kick(state["psi"], V, m_per_hbar, dt)
+            if use_quantum and (V is not None or do_self_interaction):
+                V_quantum = 0.0 if V is None else V
+                if do_self_interaction:
+                    V_quantum += self._self_interaction_potential(state["psi"])
+                state["psi"] = quantum_kick(state["psi"], V_quantum, m_per_hbar, dt)
+
+            if V is not None:
                 if use_hydro:
                     state["vx"], state["vy"], state["vz"] = hydro_accelerate(
                         state["vx"], state["vy"], state["vz"], V, kx, ky, kz, dt
@@ -522,8 +648,9 @@ class Simulation:
                     state["vel"] = particles_accelerate(
                         state["vel"], state["pos"], V, kx, ky, kz, dx, dt
                     )
-                if use_custom:
-                    state = custom_kick(state, V, dt)
+
+            if self.custom_kick is not None:
+                state = self.custom_kick(state, 0.0 if V is None else V, dt)
 
             return state
 
@@ -539,9 +666,9 @@ class Simulation:
                 state["pos"] = particles_drift(
                     state["pos"], state["vel"], dt, domain_size
                 )
-            if use_custom:
-                state = custom_drift(state, k_sq, dt)
-            if use_hydro and accrete_gas:
+            if self.custom_drift is not None:
+                state = self.custom_drift(state, k_sq, dt)
+            if use_hydro and use_particles and accrete_gas:
                 G = constants["gravitational_constant"]
                 state["mass"], state["rho"] = particles_accrete_gas(
                     state["mass"], state["rho"], state["pos"], G, c_sound, dx, dt
@@ -587,7 +714,10 @@ class Simulation:
             for i in range(1, num_checkpoints + 1):
                 i_timestep = (i - 1) * nt_sub
                 carry = jax.lax.fori_loop(
-                    i_timestep, i_timestep + nt_sub, _update, init_val=carry
+                    i_timestep,
+                    i_timestep + nt_sub,
+                    _update,
+                    init_val=carry,
                 )
                 state, _, _, _, _ = carry
                 jax.block_until_ready(state)

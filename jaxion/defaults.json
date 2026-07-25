@@ -56,6 +56,10 @@
       "default": 1.0,
       "description": "safety factor for time stepping."
     },
+    "max_timestep": {
+      "default": null,
+      "description": "optional upper bound on the fixed timestep [kpc/(km/s)]."
+    },
     "adaptive": { 
       "default": false,
       "description": "switch on for adaptive time stepping."
@@ -86,7 +90,7 @@
     },
     "f_15": { 
       "default": 0.0,
-      "description": "self-interaction strength [10^{15} GeV]."
+      "description": "signed self-interaction scale [10^{15} GeV]: negative is attractive, positive is repulsive."
     }
   },
   "hydro": {
