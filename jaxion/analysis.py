@@ -46,15 +46,16 @@ def radial_power_spectrum(data_cube, kx, ky, kz, box_size):
     # if dim == 2:
     #    k_r = jnp.sqrt(kx**2 + ky**2)
     k_r = jnp.sqrt(kx**2 + ky**2 + kz**2)
+    dk = 2.0 * jnp.pi / box_size
+    mode_r = k_r / dk
 
     Pf, _ = jnp.histogram(
-        k_r, range=(-0.5, half_size - 0.5), bins=half_size, weights=phi_k
+        mode_r, range=(-0.5, half_size - 0.5), bins=half_size, weights=phi_k
     )
-    norm, _ = jnp.histogram(k_r, range=(-0.5, half_size - 0.5), bins=half_size)
+    norm, _ = jnp.histogram(mode_r, range=(-0.5, half_size - 0.5), bins=half_size)
     Pf /= norm + (norm == 0)
 
-    k = 2.0 * jnp.pi * jnp.arange(half_size) / box_size
-    dk = 2.0 * jnp.pi / box_size
+    k = dk * jnp.arange(half_size)
 
     Pf /= dk**dim
 

@@ -128,97 +128,53 @@ def particles_drift(pos, vel, dt, domain_size):
 
 def particles_accrete_gas(mass, rho, pos, G, sound_speed, dx, dt):
     """Accrete gas onto particles (Bondi)."""
-    n_particle = pos.shape[0]
     i, ip1, w_i, w_ip1 = get_cic_indices_and_weights(pos, dx, rho.shape)
-    d_mass = jnp.zeros_like(mass)
-    d_rho = jnp.zeros_like(rho)
     lam = jnp.exp(1.5) / 4.0  # ≈ 1.12
     vol = dx**3
 
-    def accrete(s, deltas):
-        """Deposit the particle mass into the grid."""
-        d_mass, d_rho = deltas
-        dM_fac = dt * 4.0 * jnp.pi * lam * (G * mass[s]) ** 2 / sound_speed**3
-        # dM = dM_fac * rho
+    cells = jnp.stack(
+        (
+            jnp.stack((i[:, 0], i[:, 1], i[:, 2]), axis=1),
+            jnp.stack((ip1[:, 0], i[:, 1], i[:, 2]), axis=1),
+            jnp.stack((i[:, 0], ip1[:, 1], i[:, 2]), axis=1),
+            jnp.stack((i[:, 0], i[:, 1], ip1[:, 2]), axis=1),
+            jnp.stack((ip1[:, 0], ip1[:, 1], i[:, 2]), axis=1),
+            jnp.stack((ip1[:, 0], i[:, 1], ip1[:, 2]), axis=1),
+            jnp.stack((i[:, 0], ip1[:, 1], ip1[:, 2]), axis=1),
+            jnp.stack((ip1[:, 0], ip1[:, 1], ip1[:, 2]), axis=1),
+        ),
+        axis=1,
+    )
+    weights = jnp.stack(
+        (
+            w_i[:, 0] * w_i[:, 1] * w_i[:, 2],
+            w_ip1[:, 0] * w_i[:, 1] * w_i[:, 2],
+            w_i[:, 0] * w_ip1[:, 1] * w_i[:, 2],
+            w_i[:, 0] * w_i[:, 1] * w_ip1[:, 2],
+            w_ip1[:, 0] * w_ip1[:, 1] * w_i[:, 2],
+            w_ip1[:, 0] * w_i[:, 1] * w_ip1[:, 2],
+            w_i[:, 0] * w_ip1[:, 1] * w_ip1[:, 2],
+            w_ip1[:, 0] * w_ip1[:, 1] * w_ip1[:, 2],
+        ),
+        axis=1,
+    )
 
-        dm = w_i[s, 0] * w_i[s, 1] * w_i[s, 2] * dM_fac * rho[i[s, 0], i[s, 1], i[s, 2]]
-        d_rho = d_rho.at[i[s, 0], i[s, 1], i[s, 2]].add(-dm / vol)
-        d_mass = d_mass.at[s].add(dm)
+    _, ny, nz = rho.shape
+    flat_cells = cells[:, :, 0] * (ny * nz) + cells[:, :, 1] * nz + cells[:, :, 2]
+    local_density = rho.reshape(-1)[flat_cells]
+    dM_fac = dt * 4.0 * jnp.pi * lam * (G * mass) ** 2 / sound_speed**3
+    requested = weights * dM_fac[:, None] * local_density
 
-        dm = (
-            w_ip1[s, 0]
-            * w_i[s, 1]
-            * w_i[s, 2]
-            * dM_fac
-            * rho[ip1[s, 0], i[s, 1], i[s, 2]]
-        )
-        d_rho = d_rho.at[ip1[s, 0], i[s, 1], i[s, 2]].add(-dm / vol)
-        d_mass = d_mass.at[s].add(dm)
+    requested_per_cell = jnp.zeros(rho.size).at[flat_cells].add(requested)
+    available_per_cell = jnp.maximum(rho.reshape(-1), 0.0) * vol
+    scale = jnp.minimum(
+        1.0,
+        available_per_cell
+        / jnp.where(requested_per_cell > 0.0, requested_per_cell, 1.0),
+    )
+    transferred = requested * scale[flat_cells]
 
-        dm = (
-            w_i[s, 0]
-            * w_ip1[s, 1]
-            * w_i[s, 2]
-            * dM_fac
-            * rho[i[s, 0], ip1[s, 1], i[s, 2]]
-        )
-        d_rho = d_rho.at[i[s, 0], ip1[s, 1], i[s, 2]].add(-dm / vol)
-        d_mass = d_mass.at[s].add(dm)
-
-        dm = (
-            w_i[s, 0]
-            * w_i[s, 1]
-            * w_ip1[s, 2]
-            * dM_fac
-            * rho[i[s, 0], i[s, 1], ip1[s, 2]]
-        )
-        d_rho = d_rho.at[i[s, 0], i[s, 1], ip1[s, 2]].add(-dm / vol)
-        d_mass = d_mass.at[s].add(dm)
-
-        dm = (
-            w_ip1[s, 0]
-            * w_ip1[s, 1]
-            * w_i[s, 2]
-            * dM_fac
-            * rho[ip1[s, 0], ip1[s, 1], i[s, 2]]
-        )
-        d_rho = d_rho.at[ip1[s, 0], ip1[s, 1], i[s, 2]].add(-dm / vol)
-        d_mass = d_mass.at[s].add(dm)
-
-        dm = (
-            w_ip1[s, 0]
-            * w_i[s, 1]
-            * w_ip1[s, 2]
-            * dM_fac
-            * rho[ip1[s, 0], i[s, 1], ip1[s, 2]]
-        )
-        d_rho = d_rho.at[ip1[s, 0], i[s, 1], ip1[s, 2]].add(-dm / vol)
-        d_mass = d_mass.at[s].add(dm)
-
-        dm = (
-            w_i[s, 0]
-            * w_ip1[s, 1]
-            * w_ip1[s, 2]
-            * dM_fac
-            * rho[i[s, 0], ip1[s, 1], ip1[s, 2]]
-        )
-        d_rho = d_rho.at[i[s, 0], ip1[s, 1], ip1[s, 2]].add(-dm / vol)
-        d_mass = d_mass.at[s].add(dm)
-
-        dm = (
-            w_ip1[s, 0]
-            * w_ip1[s, 1]
-            * w_ip1[s, 2]
-            * dM_fac
-            * rho[ip1[s, 0], ip1[s, 1], ip1[s, 2]]
-        )
-        d_rho = d_rho.at[ip1[s, 0], ip1[s, 1], ip1[s, 2]].add(-dm / vol)
-        d_mass = d_mass.at[s].add(dm)
-
-        return d_mass, d_rho
-
-    d_mass, d_rho = jax.lax.fori_loop(0, n_particle, accrete, (d_mass, d_rho))
-    mass = mass + d_mass
-    rho = rho + d_rho
-
-    return mass, rho
+    d_mass = jnp.sum(transferred, axis=1)
+    removed_per_cell = jnp.zeros(rho.size).at[flat_cells].add(transferred)
+    rho = rho - (removed_per_cell / vol).reshape(rho.shape)
+    return mass + d_mass, rho

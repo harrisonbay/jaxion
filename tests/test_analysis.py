@@ -1,8 +1,9 @@
 import jax.numpy as jnp
-import jaxion
-from jaxion.quantum import quantum_velocity
-from jaxion.analysis import radial_power_spectrum
 import pytest
+
+import jaxion
+from jaxion.analysis import radial_power_spectrum
+from jaxion.quantum import quantum_velocity
 
 
 def test_quantum_velocity_and_radial_power_spectrum():
@@ -20,9 +21,28 @@ def test_quantum_velocity_and_radial_power_spectrum():
 
     vx, _, _ = quantum_velocity(psi, dx, m_per_hbar)
 
-    Pf, _, _ = radial_power_spectrum(vx, kx, ky, kz, box_size)
+    Pf, _, total_power = radial_power_spectrum(vx, kx, ky, kz, box_size)
 
-    assert jnp.max(Pf) == pytest.approx(8244.606, rel=1e-4)
+    assert jnp.all(jnp.isfinite(Pf))
+    assert total_power > 0
+
+
+@pytest.mark.parametrize(("box_size", "mode"), [(10.0, 2), (10.0, 3), (1.0, 1)])
+def test_radial_power_spectrum_preserves_physical_mode(box_size, mode):
+    sim = jaxion.Simulation(
+        {
+            "domain": {"box_size": box_size},
+            "output": {"save": False},
+        }
+    )
+    xx, _, _ = sim.grid
+    data = jnp.cos(2.0 * jnp.pi * mode * xx / box_size)
+
+    Pf, k, total_power = radial_power_spectrum(data, *sim.kgrid, box_size)
+
+    assert int(jnp.argmax(Pf)) == mode
+    assert float(k[mode]) == pytest.approx(2.0 * jnp.pi * mode / box_size)
+    assert float(total_power) == pytest.approx(box_size**3 / 4.0)
 
 
 def test_radial_power_spectrum_rejects_non_cubic_data():
