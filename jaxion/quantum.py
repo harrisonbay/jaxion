@@ -1,3 +1,5 @@
+from typing import NamedTuple
+
 import jax.numpy as jnp
 import jaxdecomp as jd
 
@@ -16,6 +18,14 @@ def quantum_drift(psi, k_sq, m_per_hbar, dt):
     return psi
 
 
+class QuantumResolutionDiagnostic(NamedTuple):
+    """Spectral guard metrics for a sampled quantum wavefunction."""
+
+    unresolved_power_fraction: jnp.ndarray
+    unresolved_kinetic_fraction: jnp.ndarray
+    finite: jnp.ndarray
+
+
 def _spectral_resolution_diagnostic(psi_hat, k_sq, cutoff_k_sq):
     amplitude = jnp.abs(psi_hat)
     amplitude_scale = jnp.max(amplitude)
@@ -24,20 +34,41 @@ def _spectral_resolution_diagnostic(psi_hat, k_sq, cutoff_k_sq):
     )
     power = scaled_amplitude**2
     total_power = jnp.sum(power)
-    unresolved_power = jnp.sum(jnp.where(k_sq >= cutoff_k_sq, power, 0.0))
+    # These values can reach the same mathematical boundary through different
+    # floating-point expressions. Include a few ulps so an exact configured
+    # boundary mode cannot slip below the guard through rounding.
+    cutoff_tolerance = 8.0 * jnp.finfo(k_sq.dtype).eps
+    unresolved = k_sq >= cutoff_k_sq * (1.0 - cutoff_tolerance)
+    unresolved_power = jnp.sum(jnp.where(unresolved, power, 0.0))
     unresolved_fraction = jnp.where(
         total_power > 0.0, unresolved_power / total_power, 0.0
+    )
+
+    kinetic_power = k_sq * power
+    total_kinetic_power = jnp.sum(kinetic_power)
+    unresolved_kinetic_power = jnp.sum(jnp.where(unresolved, kinetic_power, 0.0))
+    unresolved_kinetic_fraction = jnp.where(
+        total_kinetic_power > 0.0,
+        unresolved_kinetic_power / total_kinetic_power,
+        0.0,
     )
     finite = (
         jnp.all(jnp.isfinite(psi_hat))
         & jnp.isfinite(amplitude_scale)
         & jnp.isfinite(unresolved_fraction)
+        & jnp.isfinite(unresolved_kinetic_fraction)
+        & jnp.isfinite(total_power)
+        & jnp.isfinite(total_kinetic_power)
     )
-    return unresolved_fraction, finite
+    return QuantumResolutionDiagnostic(
+        unresolved_power_fraction=unresolved_fraction,
+        unresolved_kinetic_fraction=unresolved_kinetic_fraction,
+        finite=finite,
+    )
 
 
 def quantum_resolution_diagnostic(psi, k_sq, cutoff_k_sq):
-    """Return high-wavenumber power fraction and finite-state status."""
+    """Return named high-wavenumber power, kinetic, and finite-state metrics."""
     psi_hat = jd.fft.pfft3d(psi)
     return _spectral_resolution_diagnostic(psi_hat, k_sq, cutoff_k_sq)
 
@@ -45,12 +76,10 @@ def quantum_resolution_diagnostic(psi, k_sq, cutoff_k_sq):
 def quantum_drift_with_resolution(psi, k_sq, m_per_hbar, dt, cutoff_k_sq):
     """Drift while reusing its FFT for the spatial-resolution diagnostic."""
     psi_hat = jd.fft.pfft3d(psi)
-    unresolved_fraction, finite = _spectral_resolution_diagnostic(
-        psi_hat, k_sq, cutoff_k_sq
-    )
+    diagnostic = _spectral_resolution_diagnostic(psi_hat, k_sq, cutoff_k_sq)
     psi_hat = jnp.exp(dt * (-1.0j * k_sq / m_per_hbar / 2.0)) * psi_hat
     psi = jd.fft.pifft3d(psi_hat)
-    return psi, unresolved_fraction, finite
+    return psi, diagnostic
 
 
 def get_gradient(psi, kx, ky, kz):

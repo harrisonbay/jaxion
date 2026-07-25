@@ -31,11 +31,23 @@ guard band near the Nyquist limit. By default it warns once if more than
 ``1e-6`` of the power is at wavelengths of ``2.5`` cells or fewer. Set
 ``quantum.de_broglie_check_action`` to ``"error"`` for strict runs and
 ``quantum.de_broglie_check_interval`` to ``1`` to stop at the first detected
-iteration. Checkpoint and final returned states are checked again after their
-last kick.
+drift. The optional ``quantum.max_unresolved_kinetic_fraction`` applies the
+same guard after weighting spectral power by :math:`k^2`, which can reveal a
+small high-wavenumber component carrying appreciable kinetic energy.
+Checkpoint and final returned states are checked again after their last kick.
+Both fractions are included in a failure report even when the kinetic
+threshold is disabled.
 
 This diagnostic detects significant power approaching the grid cutoff; it
-cannot reconstruct a mode that was already aliased before being sampled.
+cannot reconstruct a mode that was already aliased before being sampled. Its
+global power fractions can also miss a spatially localized feature below the
+configured tolerance, so passing the guard is necessary but does not establish
+grid convergence. The cutoff is spherical in Fourier space
+(:math:`|\mathbf{k}|`), so it conservatively includes diagonal modes whose
+individual Cartesian wavelengths exceed the configured value. The default
+2.5-cell guard band and ``1e-6`` tolerance are numerical policies, not
+universal physical convergence criteria; production studies should still
+demonstrate convergence under spatial and temporal refinement.
 
 For cosmological simulations, one can define:
 

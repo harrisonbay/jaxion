@@ -99,6 +99,17 @@ class Simulation:
             raise ValueError(
                 "quantum.max_unresolved_power_fraction must be finite and in [0, 1)."
             )
+        unresolved_kinetic_fraction = self.params["quantum"][
+            "max_unresolved_kinetic_fraction"
+        ]
+        if unresolved_kinetic_fraction is not None and (
+            not math.isfinite(unresolved_kinetic_fraction)
+            or not 0.0 <= unresolved_kinetic_fraction < 1.0
+        ):
+            raise ValueError(
+                "quantum.max_unresolved_kinetic_fraction must be finite and "
+                "in [0, 1), or null."
+            )
         check_interval = self.params["quantum"]["de_broglie_check_interval"]
         if (
             isinstance(check_interval, bool)
@@ -486,6 +497,9 @@ class Simulation:
         max_unresolved_power_fraction = self.params["quantum"][
             "max_unresolved_power_fraction"
         ]
+        max_unresolved_kinetic_fraction = self.params["quantum"][
+            "max_unresolved_kinetic_fraction"
+        ]
         resolution_check_interval = self.params["quantum"]["de_broglie_check_interval"]
         check_quantum_resolution = use_quantum and min_de_broglie_cells is not None
         use_callback = self.callback is not None
@@ -546,28 +560,56 @@ class Simulation:
                 path = ocp.test_utils.erase_and_create_empty(checkpoint_dir)
             async_checkpoint_manager = ocp.CheckpointManager(path, options=options)
 
-        def resolution_message(step, unresolved_fraction):
-            location = "initial state" if step < 0 else f"state after step {step + 1}"
-            return (
-                f"Quantum de Broglie resolution guard failed for {location}: "
-                f"{unresolved_fraction:.6g} of wavefunction power is at "
-                f"wavelengths <= {min_de_broglie_cells} cells, exceeding "
-                "quantum.max_unresolved_power_fraction="
-                f"{max_unresolved_power_fraction}."
+        def resolution_violated(diagnostic):
+            power_violated = (
+                diagnostic.unresolved_power_fraction > max_unresolved_power_fraction
+            )
+            if max_unresolved_kinetic_fraction is None:
+                return power_violated
+            return power_violated | (
+                diagnostic.unresolved_kinetic_fraction > max_unresolved_kinetic_fraction
             )
 
-        resolution_violation_reported = False
-        if check_quantum_resolution:
-            initial_fraction, initial_finite = quantum_resolution_diagnostic(
-                state["psi"], k_sq, resolution_cutoff_k_sq
+        def resolution_message(location, power_fraction, kinetic_fraction):
+            message = (
+                f"Quantum de Broglie resolution guard failed {location}: "
+                f"wavefunction power fraction={power_fraction:.6g} at "
+                f"wavelengths <= {min_de_broglie_cells} cells, with "
+                "quantum.max_unresolved_power_fraction="
+                f"{max_unresolved_power_fraction}; kinetic-weighted "
+                f"fraction={kinetic_fraction:.6g}"
             )
-            initial_fraction = float(initial_fraction)
+            if max_unresolved_kinetic_fraction is not None:
+                message += (
+                    ", with quantum.max_unresolved_kinetic_fraction="
+                    f"{max_unresolved_kinetic_fraction}"
+                )
+            else:
+                message += " (reporting only; kinetic threshold is null)"
+            return message + "."
+
+        resolution_violation_reported = False
+        if use_quantum:
+            if check_quantum_resolution:
+                initial_diagnostic = quantum_resolution_diagnostic(
+                    state["psi"], k_sq, resolution_cutoff_k_sq
+                )
+                initial_finite = initial_diagnostic.finite
+            else:
+                initial_diagnostic = None
+                initial_finite = jnp.all(jnp.isfinite(state["psi"]))
             if not bool(initial_finite):
                 raise FloatingPointError(
                     "Initial quantum wavefunction contains nonfinite values."
                 )
-            if initial_fraction > max_unresolved_power_fraction:
-                message = resolution_message(-1, initial_fraction)
+            if check_quantum_resolution and bool(
+                resolution_violated(initial_diagnostic)
+            ):
+                message = resolution_message(
+                    "for the initial state",
+                    float(initial_diagnostic.unresolved_power_fraction),
+                    float(initial_diagnostic.unresolved_kinetic_fraction),
+                )
                 if de_broglie_check_action == "error":
                     raise RuntimeError(message)
                 if jax.process_index() == 0:
@@ -582,6 +624,7 @@ class Simulation:
             k_sq,
             jnp.asarray(resolution_violation_reported),
             jnp.asarray(-1, dtype=jnp.int32),
+            jnp.asarray(0.0),
             jnp.asarray(0.0),
             jnp.asarray(-1, dtype=jnp.int32),
         )
@@ -620,23 +663,24 @@ class Simulation:
 
         def _drift(state, k_sq, dt):
             # Drift (full-step)
-            unresolved_fraction = jnp.asarray(0.0)
+            unresolved_power_fraction = jnp.asarray(0.0)
+            unresolved_kinetic_fraction = jnp.asarray(0.0)
             quantum_finite = jnp.asarray(True)
             if use_quantum:
                 if check_quantum_resolution:
-                    (
-                        state["psi"],
-                        unresolved_fraction,
-                        quantum_finite,
-                    ) = quantum_drift_with_resolution(
+                    state["psi"], diagnostic = quantum_drift_with_resolution(
                         state["psi"],
                         k_sq,
                         m_per_hbar,
                         dt,
                         resolution_cutoff_k_sq,
                     )
+                    unresolved_power_fraction = diagnostic.unresolved_power_fraction
+                    unresolved_kinetic_fraction = diagnostic.unresolved_kinetic_fraction
+                    quantum_finite = diagnostic.finite
                 else:
                     state["psi"] = quantum_drift(state["psi"], k_sq, m_per_hbar, dt)
+                    quantum_finite = jnp.all(jnp.isfinite(state["psi"]))
             if use_hydro:
                 state["rho"], state["vx"], state["vy"], state["vz"] = hydro_fluxes(
                     state["rho"], state["vx"], state["vy"], state["vz"], dt, dx, c_sound
@@ -653,7 +697,12 @@ class Simulation:
                     state["mass"], state["rho"], state["pos"], G, c_sound, dx, dt
                 )
 
-            return state, unresolved_fraction, quantum_finite
+            return (
+                state,
+                unresolved_power_fraction,
+                unresolved_kinetic_fraction,
+                quantum_finite,
+            )
 
         def _update(i, carry):
             # Update the simulation state by one timestep
@@ -666,11 +715,17 @@ class Simulation:
                 k_sq,
                 resolution_violation_reported,
                 resolution_violation_step,
-                resolution_violation_fraction,
+                resolution_violation_power_fraction,
+                resolution_violation_kinetic_fraction,
                 resolution_nonfinite_step,
             ) = carry
             state = _kick(state, kx, ky, kz, k_sq, 0.5 * dt)
-            state, unresolved_fraction, quantum_finite = _drift(state, k_sq, dt)
+            (
+                state,
+                unresolved_power_fraction,
+                unresolved_kinetic_fraction,
+                quantum_finite,
+            ) = _drift(state, k_sq, dt)
             # update time & redshift
             state["t"] += dt
             if use_cosmology:
@@ -680,30 +735,43 @@ class Simulation:
                 state["redshift"] = 1.0 / scale_factor - 1.0
             state = _kick(state, kx, ky, kz, k_sq, 0.5 * dt)
 
-            if check_quantum_resolution:
+            if use_callback:
+                custom_callback(i, state)
+
+            if use_quantum:
                 quantum_finite &= jnp.all(jnp.isfinite(state["psi"]))
-                resolution_violated = (
-                    unresolved_fraction > max_unresolved_power_fraction
-                )
-                first_new_violation = (
-                    resolution_violated & ~resolution_violation_reported
-                ) & (resolution_violation_step < 0)
-                resolution_violation_step = jnp.where(
-                    first_new_violation, i, resolution_violation_step
-                )
-                resolution_violation_fraction = jnp.where(
-                    first_new_violation,
-                    unresolved_fraction,
-                    resolution_violation_fraction,
-                )
                 resolution_nonfinite_step = jnp.where(
                     ~quantum_finite & (resolution_nonfinite_step < 0),
                     i,
                     resolution_nonfinite_step,
                 )
-
-            if use_callback:
-                custom_callback(i, state)
+                if check_quantum_resolution:
+                    power_violated = (
+                        unresolved_power_fraction > max_unresolved_power_fraction
+                    )
+                    if max_unresolved_kinetic_fraction is None:
+                        violated = power_violated
+                    else:
+                        violated = power_violated | (
+                            unresolved_kinetic_fraction
+                            > max_unresolved_kinetic_fraction
+                        )
+                    first_new_violation = (
+                        violated & ~resolution_violation_reported
+                    ) & (resolution_violation_step < 0)
+                    resolution_violation_step = jnp.where(
+                        first_new_violation, i, resolution_violation_step
+                    )
+                    resolution_violation_power_fraction = jnp.where(
+                        first_new_violation,
+                        unresolved_power_fraction,
+                        resolution_violation_power_fraction,
+                    )
+                    resolution_violation_kinetic_fraction = jnp.where(
+                        first_new_violation,
+                        unresolved_kinetic_fraction,
+                        resolution_violation_kinetic_fraction,
+                    )
 
             return (
                 state,
@@ -713,27 +781,34 @@ class Simulation:
                 k_sq,
                 resolution_violation_reported,
                 resolution_violation_step,
-                resolution_violation_fraction,
+                resolution_violation_power_fraction,
+                resolution_violation_kinetic_fraction,
                 resolution_nonfinite_step,
             )
 
         def _report_resolution_violation(carry):
-            if not check_quantum_resolution:
+            if not use_quantum:
                 return carry
 
-            nonfinite_step = int(carry[8])
+            nonfinite_step = int(carry[9])
             if nonfinite_step >= 0:
                 raise FloatingPointError(
                     "Quantum wavefunction became nonfinite "
                     f"after step {nonfinite_step + 1}."
                 )
 
+            if not check_quantum_resolution:
+                return carry
+
             violation_step = int(carry[6])
             if violation_step < 0:
                 return carry
 
-            unresolved_fraction = float(carry[7])
-            message = resolution_message(violation_step, unresolved_fraction)
+            message = resolution_message(
+                f"before quantum drift in step {violation_step + 1}",
+                float(carry[7]),
+                float(carry[8]),
+            )
             if de_broglie_check_action == "error":
                 raise RuntimeError(message)
             if jax.process_index() == 0:
@@ -743,26 +818,37 @@ class Simulation:
                 jnp.asarray(True),
                 jnp.asarray(-1, dtype=jnp.int32),
                 jnp.asarray(0.0),
+                jnp.asarray(0.0),
                 jnp.asarray(-1, dtype=jnp.int32),
             )
 
         def _check_visible_quantum_state(state, completed_steps, carry):
-            if not check_quantum_resolution:
+            if not use_quantum:
                 return carry
 
-            unresolved_fraction, finite = quantum_resolution_diagnostic(
-                state["psi"], k_sq, resolution_cutoff_k_sq
-            )
-            unresolved_fraction = float(unresolved_fraction)
+            if check_quantum_resolution:
+                diagnostic = quantum_resolution_diagnostic(
+                    state["psi"], k_sq, resolution_cutoff_k_sq
+                )
+                finite = diagnostic.finite
+            else:
+                diagnostic = None
+                finite = jnp.all(jnp.isfinite(state["psi"]))
             if not bool(finite):
                 raise FloatingPointError(
                     "Quantum wavefunction is nonfinite in the externally "
                     f"visible state after step {completed_steps}."
                 )
-            if unresolved_fraction > max_unresolved_power_fraction and not bool(
-                carry[5]
+            if (
+                check_quantum_resolution
+                and bool(resolution_violated(diagnostic))
+                and not bool(carry[5])
             ):
-                message = resolution_message(completed_steps - 1, unresolved_fraction)
+                message = resolution_message(
+                    f"for the externally visible state after step {completed_steps}",
+                    float(diagnostic.unresolved_power_fraction),
+                    float(diagnostic.unresolved_kinetic_fraction),
+                )
                 if de_broglie_check_action == "error":
                     raise RuntimeError(message)
                 if jax.process_index() == 0:
@@ -786,7 +872,11 @@ class Simulation:
                 )
                 jax.block_until_ready(carry[6])
                 carry = _report_resolution_violation(carry)
-                if bool(carry[5]) and de_broglie_check_action == "warn":
+                if (
+                    check_quantum_resolution
+                    and bool(carry[5])
+                    and de_broglie_check_action == "warn"
+                ):
                     if chunk_end < end:
                         carry = jax.lax.fori_loop(
                             chunk_end, end, _update, init_val=carry
@@ -815,7 +905,7 @@ class Simulation:
             for i in range(1, num_checkpoints + 1):
                 i_timestep = (i - 1) * nt_sub
                 carry = _advance(i_timestep, i_timestep + nt_sub, carry)
-                state, _, _, _, _, _, _, _, _ = carry
+                state, _, _, _, _, _, _, _, _, _ = carry
                 jax.block_until_ready(state)
                 carry = _check_visible_quantum_state(state, i_timestep + nt_sub, carry)
                 # save state
@@ -835,7 +925,7 @@ class Simulation:
                     self.custom_plot(state, checkpoint_dir, i, self.params)
         else:
             carry = _advance(0, nt, carry)
-            state, _, _, _, _, _, _, _, _ = carry
+            state, _, _, _, _, _, _, _, _, _ = carry
             carry = _check_visible_quantum_state(state, nt, carry)
         jax.block_until_ready(state)
         if jax.process_index() == 0:

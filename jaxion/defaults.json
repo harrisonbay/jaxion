@@ -100,6 +100,10 @@
       "default": 1e-6,
       "description": "maximum wavefunction power fraction allowed at wavelengths at or below min_de_broglie_cells."
     },
+    "max_unresolved_kinetic_fraction": {
+      "default": null,
+      "description": "optional maximum kinetic-energy-weighted spectral fraction allowed at wavelengths at or below min_de_broglie_cells."
+    },
     "de_broglie_check_interval": {
       "default": 100,
       "description": "maximum number of iterations between host-side de Broglie resolution reports."
