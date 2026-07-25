@@ -87,6 +87,26 @@
     "f_15": { 
       "default": 0.0,
       "description": "self-interaction strength [10^{15} GeV]."
+    },
+    "min_de_broglie_cells": {
+      "default": 2.5,
+      "description": "spectral guard-band wavelength in grid cells; set null to disable the runtime check."
+    },
+    "de_broglie_check_action": {
+      "default": "warn",
+      "description": "action when the de Broglie resolution check fails: 'warn' once or 'error'."
+    },
+    "max_unresolved_power_fraction": {
+      "default": 1e-6,
+      "description": "maximum wavefunction power fraction allowed at wavelengths at or below min_de_broglie_cells."
+    },
+    "max_unresolved_kinetic_fraction": {
+      "default": null,
+      "description": "optional maximum kinetic-energy-weighted spectral fraction allowed at wavelengths at or below min_de_broglie_cells."
+    },
+    "de_broglie_check_interval": {
+      "default": 100,
+      "description": "maximum number of iterations between host-side de Broglie resolution reports."
     }
   },
   "hydro": {

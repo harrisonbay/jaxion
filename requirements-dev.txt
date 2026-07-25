@@ -2,5 +2,6 @@ ruff
 pytest
 pytest-cov
 coverage-badge
+scipy
 sphinx-lint>=1.0.0
 typos
