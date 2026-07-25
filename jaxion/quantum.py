@@ -16,6 +16,43 @@ def quantum_drift(psi, k_sq, m_per_hbar, dt):
     return psi
 
 
+def _spectral_resolution_diagnostic(psi_hat, k_sq, cutoff_k_sq):
+    amplitude = jnp.abs(psi_hat)
+    amplitude_scale = jnp.max(amplitude)
+    scaled_amplitude = jnp.where(
+        amplitude_scale > 0.0, amplitude / amplitude_scale, 0.0
+    )
+    power = scaled_amplitude**2
+    total_power = jnp.sum(power)
+    unresolved_power = jnp.sum(jnp.where(k_sq >= cutoff_k_sq, power, 0.0))
+    unresolved_fraction = jnp.where(
+        total_power > 0.0, unresolved_power / total_power, 0.0
+    )
+    finite = (
+        jnp.all(jnp.isfinite(psi_hat))
+        & jnp.isfinite(amplitude_scale)
+        & jnp.isfinite(unresolved_fraction)
+    )
+    return unresolved_fraction, finite
+
+
+def quantum_resolution_diagnostic(psi, k_sq, cutoff_k_sq):
+    """Return high-wavenumber power fraction and finite-state status."""
+    psi_hat = jd.fft.pfft3d(psi)
+    return _spectral_resolution_diagnostic(psi_hat, k_sq, cutoff_k_sq)
+
+
+def quantum_drift_with_resolution(psi, k_sq, m_per_hbar, dt, cutoff_k_sq):
+    """Drift while reusing its FFT for the spatial-resolution diagnostic."""
+    psi_hat = jd.fft.pfft3d(psi)
+    unresolved_fraction, finite = _spectral_resolution_diagnostic(
+        psi_hat, k_sq, cutoff_k_sq
+    )
+    psi_hat = jnp.exp(dt * (-1.0j * k_sq / m_per_hbar / 2.0)) * psi_hat
+    psi = jd.fft.pifft3d(psi_hat)
+    return psi, unresolved_fraction, finite
+
+
 def get_gradient(psi, kx, ky, kz):
     """
     Computes gradient of wavefunction psi

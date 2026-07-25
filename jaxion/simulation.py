@@ -1,29 +1,38 @@
+import json
+import math
+import os
+import time
+import warnings
+
 import jax
 import jax.numpy as jnp
 import orbax.checkpoint as ocp
-import os
-import json
-import time
 
 from .constants import constants
-from .quantum import quantum_kick, quantum_drift, quantum_velocity
+from .cosmology import get_next_scale_factor, get_supercomoving_time_interval
 from .gravity import calculate_gravitational_potential
-from .hydro import hydro_fluxes, hydro_accelerate
+from .hydro import hydro_accelerate, hydro_fluxes
 from .particles import (
-    particles_accelerate,
-    particles_drift,
-    particles_accrete_gas,
     bin_particles,
+    particles_accelerate,
+    particles_accrete_gas,
+    particles_drift,
 )
-from .cosmology import get_supercomoving_time_interval, get_next_scale_factor
+from .quantum import (
+    quantum_drift,
+    quantum_drift_with_resolution,
+    quantum_kick,
+    quantum_resolution_diagnostic,
+    quantum_velocity,
+)
 from .utils import (
-    set_up_parameters,
-    print_parameters,
     print_distributed_info,
+    print_parameters,
+    set_up_parameters,
     xmeshgrid,
     xmeshgrid_transpose,
-    xzeros,
     xones,
+    xzeros,
 )
 from .visualization import plot_sim
 
@@ -65,6 +74,40 @@ class Simulation:
             raise ValueError("aspect_ratio * resolution must be an integer.")
         if self.nx % 2 != 0:
             raise ValueError("nx (aspect_ratio * resolution) must be divisible by 2.")
+        min_de_broglie_cells = self.params["quantum"]["min_de_broglie_cells"]
+        if min_de_broglie_cells is not None and (
+            not math.isfinite(min_de_broglie_cells) or min_de_broglie_cells <= 2.0
+        ):
+            raise ValueError(
+                "quantum.min_de_broglie_cells must be finite and greater "
+                "than 2, or null."
+            )
+        if self.params["quantum"]["de_broglie_check_action"] not in {
+            "warn",
+            "error",
+        }:
+            raise ValueError(
+                "quantum.de_broglie_check_action must be 'warn' or 'error'."
+            )
+        unresolved_power_fraction = self.params["quantum"][
+            "max_unresolved_power_fraction"
+        ]
+        if (
+            not math.isfinite(unresolved_power_fraction)
+            or not 0.0 <= unresolved_power_fraction < 1.0
+        ):
+            raise ValueError(
+                "quantum.max_unresolved_power_fraction must be finite and in [0, 1)."
+            )
+        check_interval = self.params["quantum"]["de_broglie_check_interval"]
+        if (
+            isinstance(check_interval, bool)
+            or not isinstance(check_interval, int)
+            or check_interval <= 0
+        ):
+            raise ValueError(
+                "quantum.de_broglie_check_interval must be a positive integer."
+            )
 
         if self.params["time"]["adaptive"]:
             raise NotImplementedError("Adaptive time stepping is not yet implemented.")
@@ -438,6 +481,13 @@ class Simulation:
         if use_custom:
             custom_kick = self.custom_kick
             custom_drift = self.custom_drift
+        min_de_broglie_cells = self.params["quantum"]["min_de_broglie_cells"]
+        de_broglie_check_action = self.params["quantum"]["de_broglie_check_action"]
+        max_unresolved_power_fraction = self.params["quantum"][
+            "max_unresolved_power_fraction"
+        ]
+        resolution_check_interval = self.params["quantum"]["de_broglie_check_interval"]
+        check_quantum_resolution = use_quantum and min_de_broglie_cells is not None
         use_callback = self.callback is not None
         if use_callback:
             custom_callback = self.callback
@@ -483,6 +533,9 @@ class Simulation:
         if use_gravity or use_quantum:
             kx, ky, kz = self.kgrid
             k_sq = kx**2 + ky**2 + kz**2
+        resolution_cutoff_k_sq = None
+        if check_quantum_resolution:
+            resolution_cutoff_k_sq = (2.0 * jnp.pi / (min_de_broglie_cells * dx)) ** 2
 
         # Checkpointer
         if save:
@@ -493,7 +546,45 @@ class Simulation:
                 path = ocp.test_utils.erase_and_create_empty(checkpoint_dir)
             async_checkpoint_manager = ocp.CheckpointManager(path, options=options)
 
-        carry = (state, kx, ky, kz, k_sq)
+        def resolution_message(step, unresolved_fraction):
+            location = "initial state" if step < 0 else f"state after step {step + 1}"
+            return (
+                f"Quantum de Broglie resolution guard failed for {location}: "
+                f"{unresolved_fraction:.6g} of wavefunction power is at "
+                f"wavelengths <= {min_de_broglie_cells} cells, exceeding "
+                "quantum.max_unresolved_power_fraction="
+                f"{max_unresolved_power_fraction}."
+            )
+
+        resolution_violation_reported = False
+        if check_quantum_resolution:
+            initial_fraction, initial_finite = quantum_resolution_diagnostic(
+                state["psi"], k_sq, resolution_cutoff_k_sq
+            )
+            initial_fraction = float(initial_fraction)
+            if not bool(initial_finite):
+                raise FloatingPointError(
+                    "Initial quantum wavefunction contains nonfinite values."
+                )
+            if initial_fraction > max_unresolved_power_fraction:
+                message = resolution_message(-1, initial_fraction)
+                if de_broglie_check_action == "error":
+                    raise RuntimeError(message)
+                if jax.process_index() == 0:
+                    warnings.warn(message, RuntimeWarning, stacklevel=2)
+                resolution_violation_reported = True
+
+        carry = (
+            state,
+            kx,
+            ky,
+            kz,
+            k_sq,
+            jnp.asarray(resolution_violation_reported),
+            jnp.asarray(-1, dtype=jnp.int32),
+            jnp.asarray(0.0),
+            jnp.asarray(-1, dtype=jnp.int32),
+        )
 
         def _kick(state, kx, ky, kz, k_sq, dt):
             # Kick (half-step)
@@ -529,8 +620,23 @@ class Simulation:
 
         def _drift(state, k_sq, dt):
             # Drift (full-step)
+            unresolved_fraction = jnp.asarray(0.0)
+            quantum_finite = jnp.asarray(True)
             if use_quantum:
-                state["psi"] = quantum_drift(state["psi"], k_sq, m_per_hbar, dt)
+                if check_quantum_resolution:
+                    (
+                        state["psi"],
+                        unresolved_fraction,
+                        quantum_finite,
+                    ) = quantum_drift_with_resolution(
+                        state["psi"],
+                        k_sq,
+                        m_per_hbar,
+                        dt,
+                        resolution_cutoff_k_sq,
+                    )
+                else:
+                    state["psi"] = quantum_drift(state["psi"], k_sq, m_per_hbar, dt)
             if use_hydro:
                 state["rho"], state["vx"], state["vy"], state["vz"] = hydro_fluxes(
                     state["rho"], state["vx"], state["vy"], state["vz"], dt, dx, c_sound
@@ -547,14 +653,24 @@ class Simulation:
                     state["mass"], state["rho"], state["pos"], G, c_sound, dx, dt
                 )
 
-            return state
+            return state, unresolved_fraction, quantum_finite
 
         def _update(i, carry):
             # Update the simulation state by one timestep
             # according to a 2nd-order `kick-drift-kick` scheme
-            state, kx, ky, kz, k_sq = carry
+            (
+                state,
+                kx,
+                ky,
+                kz,
+                k_sq,
+                resolution_violation_reported,
+                resolution_violation_step,
+                resolution_violation_fraction,
+                resolution_nonfinite_step,
+            ) = carry
             state = _kick(state, kx, ky, kz, k_sq, 0.5 * dt)
-            state = _drift(state, k_sq, dt)
+            state, unresolved_fraction, quantum_finite = _drift(state, k_sq, dt)
             # update time & redshift
             state["t"] += dt
             if use_cosmology:
@@ -564,10 +680,122 @@ class Simulation:
                 state["redshift"] = 1.0 / scale_factor - 1.0
             state = _kick(state, kx, ky, kz, k_sq, 0.5 * dt)
 
+            if check_quantum_resolution:
+                quantum_finite &= jnp.all(jnp.isfinite(state["psi"]))
+                resolution_violated = (
+                    unresolved_fraction > max_unresolved_power_fraction
+                )
+                first_new_violation = (
+                    resolution_violated & ~resolution_violation_reported
+                ) & (resolution_violation_step < 0)
+                resolution_violation_step = jnp.where(
+                    first_new_violation, i, resolution_violation_step
+                )
+                resolution_violation_fraction = jnp.where(
+                    first_new_violation,
+                    unresolved_fraction,
+                    resolution_violation_fraction,
+                )
+                resolution_nonfinite_step = jnp.where(
+                    ~quantum_finite & (resolution_nonfinite_step < 0),
+                    i,
+                    resolution_nonfinite_step,
+                )
+
             if use_callback:
                 custom_callback(i, state)
 
-            return state, kx, ky, kz, k_sq
+            return (
+                state,
+                kx,
+                ky,
+                kz,
+                k_sq,
+                resolution_violation_reported,
+                resolution_violation_step,
+                resolution_violation_fraction,
+                resolution_nonfinite_step,
+            )
+
+        def _report_resolution_violation(carry):
+            if not check_quantum_resolution:
+                return carry
+
+            nonfinite_step = int(carry[8])
+            if nonfinite_step >= 0:
+                raise FloatingPointError(
+                    "Quantum wavefunction became nonfinite "
+                    f"after step {nonfinite_step + 1}."
+                )
+
+            violation_step = int(carry[6])
+            if violation_step < 0:
+                return carry
+
+            unresolved_fraction = float(carry[7])
+            message = resolution_message(violation_step, unresolved_fraction)
+            if de_broglie_check_action == "error":
+                raise RuntimeError(message)
+            if jax.process_index() == 0:
+                warnings.warn(message, RuntimeWarning, stacklevel=2)
+            return (
+                *carry[:5],
+                jnp.asarray(True),
+                jnp.asarray(-1, dtype=jnp.int32),
+                jnp.asarray(0.0),
+                jnp.asarray(-1, dtype=jnp.int32),
+            )
+
+        def _check_visible_quantum_state(state, completed_steps, carry):
+            if not check_quantum_resolution:
+                return carry
+
+            unresolved_fraction, finite = quantum_resolution_diagnostic(
+                state["psi"], k_sq, resolution_cutoff_k_sq
+            )
+            unresolved_fraction = float(unresolved_fraction)
+            if not bool(finite):
+                raise FloatingPointError(
+                    "Quantum wavefunction is nonfinite in the externally "
+                    f"visible state after step {completed_steps}."
+                )
+            if unresolved_fraction > max_unresolved_power_fraction and not bool(
+                carry[5]
+            ):
+                message = resolution_message(completed_steps - 1, unresolved_fraction)
+                if de_broglie_check_action == "error":
+                    raise RuntimeError(message)
+                if jax.process_index() == 0:
+                    warnings.warn(message, RuntimeWarning, stacklevel=2)
+                carry = (
+                    *carry[:5],
+                    jnp.asarray(True),
+                    *carry[6:],
+                )
+            return carry
+
+        def _advance(start, end, carry):
+            if not check_quantum_resolution:
+                return jax.lax.fori_loop(start, end, _update, init_val=carry)
+
+            chunk_start = start
+            while chunk_start < end:
+                chunk_end = min(chunk_start + resolution_check_interval, end)
+                carry = jax.lax.fori_loop(
+                    chunk_start, chunk_end, _update, init_val=carry
+                )
+                jax.block_until_ready(carry[6])
+                carry = _report_resolution_violation(carry)
+                if bool(carry[5]) and de_broglie_check_action == "warn":
+                    if chunk_end < end:
+                        carry = jax.lax.fori_loop(
+                            chunk_end, end, _update, init_val=carry
+                        )
+                        jax.block_until_ready(carry[6])
+                        carry = _report_resolution_violation(carry)
+                    break
+                chunk_start = chunk_end
+            return carry
 
         # save initial state
         if jax.process_index() == 0:
@@ -586,11 +814,10 @@ class Simulation:
         if save:
             for i in range(1, num_checkpoints + 1):
                 i_timestep = (i - 1) * nt_sub
-                carry = jax.lax.fori_loop(
-                    i_timestep, i_timestep + nt_sub, _update, init_val=carry
-                )
-                state, _, _, _, _ = carry
+                carry = _advance(i_timestep, i_timestep + nt_sub, carry)
+                state, _, _, _, _, _, _, _, _ = carry
                 jax.block_until_ready(state)
+                carry = _check_visible_quantum_state(state, i_timestep + nt_sub, carry)
                 # save state
                 async_checkpoint_manager.save(i, args=ocp.args.StandardSave(state))
                 percent = int(100 * i / num_checkpoints)
@@ -607,8 +834,9 @@ class Simulation:
                 if self.custom_plot is not None:
                     self.custom_plot(state, checkpoint_dir, i, self.params)
         else:
-            carry = jax.lax.fori_loop(0, nt, _update, init_val=carry)
-            state, _, _, _, _ = carry
+            carry = _advance(0, nt, carry)
+            state, _, _, _, _, _, _, _, _ = carry
+            carry = _check_visible_quantum_state(state, nt, carry)
         jax.block_until_ready(state)
         if jax.process_index() == 0:
             print("Simulation Run Time (s): ", time.time() - t_start_timer)
